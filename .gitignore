@@ -1,0 +1,7 @@
+/mandelbrot
+/primes
+/fib
+/fib.s
+a.out
+*.o
+__pycache__/

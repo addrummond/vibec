@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""A small C compiler for Apple Silicon."""
+import argparse
+import ast
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+@dataclass(frozen=True)
+class Type:
+    size: int
+    base: "Type | None" = None
+    count: int | None = None
+
+    def pointer(self):
+        return Type(8, self)
+
+    def decay(self):
+        return self.base.pointer() if self.count is not None else self
+
+
+VOID, CHAR, INT, LONG = map(Type, (0, 1, 4, 8))
+TYPES = dict(void=VOID, char=CHAR, int=INT, long=LONG)
+KEYWORDS = set(TYPES) | set("if else while for do return break continue sizeof const static extern unsigned signed short float double struct union enum typedef switch case default goto".split())
+# Result, fixed arguments, variadic
+P = CHAR.pointer()
+BUILTINS = {
+    "printf": (INT, [P], True), "puts": (INT, [P], False),
+    "putchar": (INT, [INT], False), "getchar": (INT, [], False),
+    "strlen": (LONG, [P], False), "atoi": (INT, [P], False),
+    "malloc": (VOID.pointer(), [LONG], False),
+    "free": (VOID, [VOID.pointer()], False), "exit": (VOID, [INT], False),
+}
+TOKEN = re.compile(r"""\s+|//[^\n]*|/\*.*?\*/|\#[^\n]*|[a-zA-Z_]\w*|0[xX][\da-fA-F]+|\d+|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|<<=|>>=|\.\.\.|\+\+|--|&&|\|\||<<|>>|[+*/%&|^!=<>-]=|.""", re.S | re.ASCII)
+PREC = {op: i for i, group in enumerate([
+    "= += -= *= /= %= &= |= ^= <<= >>=", "?", "||", "&&", "|", "^", "&",
+    "== !=", "< <= > >=", "<< >>", "+ -", "* / %"
+], 1) for op in group.split()}
+
+
+@dataclass
+class Expr:
+    op: str
+    typ: Type
+    args: tuple = ()
+
+
+def number(n):
+    return Expr("num", INT if -(1 << 31) <= n < (1 << 31) else LONG, (n,))
+
+
+def align(n, unit=16):
+    return (n + unit - 1) // unit * unit
+
+
+class Compiler:
+    def __init__(self, source):
+        self.source = source
+        self.tokens = []
+        self.i = self.serial = 0
+        self.scopes = [{}]
+        self.functions = BUILTINS.copy()
+        self.loops = []
+        self.code = []
+        self.data = []
+        for m in TOKEN.finditer(source):
+            s = m[0]
+            if s.isspace() or s.startswith(("//", "/*")):
+                continue
+            if re.fullmatch(r"#\s*include\s*<(stdio|stdlib|string)\.h>\s*", s):
+                continue
+            self.tokens.append((s, m.start()))
+        self.tokens.append(("<EOF>", len(source)))
+
+    @property
+    def tok(self):
+        return self.tokens[self.i][0]
+
+    def error(self, msg):
+        pos = self.tokens[self.i][1]
+        line = self.source.count("\n", 0, pos) + 1
+        col = pos - self.source.rfind("\n", 0, pos)
+        raise ValueError(f"{line}:{col}: {msg} (at {self.tok!r})")
+
+    def take(self, s):
+        if self.tok == s:
+            self.i += 1
+            return True
+        return False
+
+    def expect(self, s):
+        if not self.take(s):
+            self.error(f"expected {s!r}")
+
+    def name(self):
+        s = self.tok
+        if not s.isidentifier() or s in KEYWORDS:
+            self.error("expected identifier")
+        self.i += 1
+        return s
+
+    def label(self):
+        self.serial += 1
+        return f"L{self.serial}"
+
+    def emit(self, *lines):
+        self.code.extend(lines)
+
+    def basetype(self):
+        self.take("const")
+        t = TYPES.get(self.tok)
+        if not t:
+            self.error("expected type")
+        self.i += 1
+        return t
+
+    def stars(self, t):
+        while self.take("*"):
+            t = t.pointer()
+        return t
+
+    def array(self, t):
+        if self.take("["):
+            if not self.tok.isdecimal() or int(self.tok) < 1:
+                self.error("expected positive array length")
+            n = int(self.tok)
+            self.i += 1
+            self.expect("]")
+            return Type(t.size * n, t, n)
+        return t
+
+    def define(self, name, t, location):
+        if not t.size or name in self.scopes[-1]:
+            self.error(f"invalid declaration of {name}")
+        var = Expr("var", t, (location,))
+        self.scopes[-1][name] = var
+        return var
+
+    def local(self, name, t):
+        self.used = align(self.used + t.size, 8)
+        return self.define(name, t, self.used)
+
+    def compile(self):
+        self.emit(".text", ".p2align 2")
+        while self.tok != "<EOF>":
+            static = self.take("static")
+            t = self.stars(self.basetype())
+            name = self.name()
+            if self.take("("):
+                self.function(name, t, static)
+            else:
+                t = self.array(t)
+                self.define(name, t, "_" + name)
+                if not static:
+                    self.data.append(f".globl _{name}")
+                self.data.extend([".p2align 3", f"_{name}:"])
+                if self.take("="):
+                    sign = -1 if self.take("-") else 1
+                    if t.count or not self.tok.isdecimal():
+                        self.error("expected decimal scalar initializer")
+                    directive = {1:"byte", 4:"long", 8:"quad"}[t.size]
+                    self.data.append(f".{directive} {sign * int(self.tok)}")
+                    self.i += 1
+                else:
+                    self.data.append(f".space {t.size}")
+                self.expect(";")
+        return "\n".join(self.code + [".data"] + self.data) + "\n"
+
+    def function(self, name, result, static):
+        params = []
+        variadic = False
+        if self.tok == "void" and self.tokens[self.i+1][0] == ")":
+            self.i += 1
+        while self.tok != ")":
+            if self.take("..."):
+                variadic = True
+                break
+            t = self.stars(self.basetype())
+            p = None if self.tok in (",", ")") else self.name()
+            if self.take("["):
+                self.expect("]")
+                t = t.pointer()
+            params.append((p, t))
+            if not self.take(","):
+                break
+            if self.tok == ")":
+                self.error("expected parameter")
+        self.expect(")")
+        if len(params) > 8:
+            self.error("at most eight fixed arguments supported")
+        self.functions[name] = result, [t for _, t in params], variadic
+        if self.take(";"):
+            return
+        if variadic:
+            self.error("variadic definitions unsupported")
+        self.result = result
+        self.end = self.label()
+        self.used = 0
+        self.scopes.append({})
+        if not static:
+            self.emit(f".globl _{name}")
+        self.emit(f"_{name}:", "stp x29, x30, [sp, #-16]!", "mov x29, sp")
+        frame = len(self.code)
+        self.emit("")
+        for i, (p, t) in enumerate(params):
+            if not p:
+                self.error("parameter needs a name")
+            self.local(p, t)
+            self.emit(f"str x{i}, [x29, #-{self.used}]")
+        self.expect("{")
+        self.block()
+        self.scopes.pop()
+        if self.used:
+            self.code[frame] = self.constant(align(self.used), "x9") + "\nsub sp, sp, x9"
+        self.emit("mov w0, #0", self.end + ":", "mov sp, x29",
+                  "ldp x29, x30, [sp], #16", "ret")
+
+    def block(self):
+        while not self.take("}"):
+            if self.tok in TYPES or self.tok == "const":
+                self.declaration()
+            else:
+                self.statement()
+
+    def declaration(self):
+        base = self.basetype()
+        while True:
+            t = self.stars(base)
+            name = self.name()
+            var = self.local(name, self.array(t))
+            if self.take("="):
+                self.gen(self.assign("=", var, self.expr()))
+            if not self.take(","):
+                break
+        self.expect(";")
+
+    def parens(self):
+        self.expect("(")
+        e = self.expr()
+        self.expect(")")
+        return e
+
+    def statement(self):
+        if self.take("{"):
+            self.scopes.append({})
+            self.block()
+            self.scopes.pop()
+        elif self.take("return"):
+            if self.tok != ";":
+                self.gen(self.expr())
+                self.convert(self.result)
+            self.expect(";")
+            self.emit("b " + self.end)
+        elif self.take("if"):
+            other, done = self.label(), self.label()
+            self.gen(self.parens())
+            self.emit("cbz x0, " + other)
+            self.statement()
+            self.emit("b " + done, other + ":")
+            if self.take("else"):
+                self.statement()
+            self.emit(done + ":")
+        elif self.tok in ("for", "while", "do"):
+            kind = self.tok
+            self.i += 1
+            self.scopes.append({})
+            start, step, done = self.label(), self.label(), self.label()
+            update = None
+            if kind == "for":
+                self.expect("(")
+                if self.tok in TYPES:
+                    self.declaration()
+                elif not self.take(";"):
+                    self.gen(self.expr())
+                    self.expect(";")
+                cond = self.expr() if self.tok != ";" else number(1)
+                self.expect(";")
+                if self.tok != ")":
+                    update = self.expr()
+                self.expect(")")
+            elif kind == "while":
+                cond = self.parens()
+            self.emit(start + ":")
+            if kind != "do":
+                self.gen(cond)
+                self.emit("cbz x0, " + done)
+            self.loops.append((done, step))
+            self.statement()
+            self.loops.pop()
+            self.emit(step + ":")
+            if update:
+                self.gen(update)
+            if kind == "do":
+                self.expect("while")
+                self.gen(self.parens())
+                self.expect(";")
+                self.emit("cbnz x0, " + start)
+            else:
+                self.emit("b " + start)
+            self.emit(done + ":")
+            self.scopes.pop()
+        elif self.tok in ("break", "continue"):
+            if not self.loops:
+                self.error("outside loop")
+            self.emit("b " + self.loops[-1][self.tok == "continue"])
+            self.i += 1
+            self.expect(";")
+        elif not self.take(";"):
+            self.gen(self.expr())
+            self.expect(";")
+
+    def expr(self, minimum=1):
+        left = self.unary()
+        while (prec := PREC.get(self.tok, 0)) >= minimum:
+            op = self.tok
+            self.i += 1
+            if op == "?":
+                yes = self.expr()
+                self.expect(":")
+                no = self.expr(prec)
+                t = max(yes.typ.decay(), no.typ.decay(), INT, key=lambda t: t.size)
+                left = Expr("?", t, (left, yes, no))
+            elif prec == 1:
+                left = self.assign(op, left, self.expr(prec))
+            else:
+                left = self.binary(op, left, self.expr(prec + 1))
+        return left
+
+    def binary(self, op, a, b):
+        x, y = a.typ.decay(), b.typ.decay()
+        if op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
+            t = INT
+        elif op == "-" and x.base and y.base:
+            t = LONG
+        elif op in ("+", "-") and x.base and not y.base:
+            t = x
+        elif op == "+" and y.base and not x.base:
+            t = y
+        elif op in ("<<", ">>") and not (x.base or y.base):
+            t = LONG if x == LONG else INT
+        elif x.base or y.base:
+            self.error("invalid pointer arithmetic")
+        else:
+            t = LONG if LONG in (x, y) else INT
+        return Expr(op, t, (a, b))
+
+    def assign(self, op, a, b, post=False):
+        if a.op not in ("var", "deref") or a.typ.count is not None:
+            self.error("expected modifiable lvalue")
+        if op != "=":
+            self.binary(op[:-1], a, b)
+        return Expr("assign", a.typ, (op[:-1], a, b, post))
+
+    def deref(self, e):
+        t = e.typ.decay().base
+        if not t or not t.size:
+            self.error("expected pointer to object")
+        return Expr("deref", t, (e,))
+
+    def unary(self):
+        op = self.tok
+        if op in ("++", "--", "*", "&", "!", "~", "-", "+", "sizeof"):
+            self.i += 1
+            if op == "sizeof" and self.tok == "(" and self.tokens[self.i+1][0] in TYPES:
+                self.i += 1
+                t = self.stars(self.basetype())
+                self.expect(")")
+                return Expr("num", LONG, (t.size,))
+            a = self.unary()
+            if op == "sizeof":
+                return Expr("num", LONG, (a.typ.size,))
+            if op == "*":
+                return self.deref(a)
+            if op == "&":
+                if a.op not in ("var", "deref"):
+                    self.error("expected lvalue")
+                return Expr("addr", a.typ.pointer(), (a,))
+            if op in ("++", "--"):
+                return self.assign(op[0]+"=", a, number(1))
+            return Expr("u"+op, LONG if a.typ == LONG and op != "!" else INT, (a,))
+        if op == "(" and self.tokens[self.i+1][0] in TYPES:
+            self.i += 1
+            t = self.stars(self.basetype())
+            self.expect(")")
+            return Expr("cast", t, (self.unary(),))
+        a = self.primary()
+        while True:
+            if self.take("["):
+                a = self.deref(self.binary("+", a, self.expr()))
+                self.expect("]")
+            elif self.tok in ("++", "--"):
+                op = self.tok[0]
+                self.i += 1
+                a = self.assign(op+"=", a, number(1), True)
+            else:
+                return a
+
+    def primary(self):
+        s = self.tok
+        if s == "(":
+            return self.parens()
+        if s[0].isdigit():
+            self.i += 1
+            try:
+                n = int(s, 8 if s.startswith("0") and s.isdecimal() else 0)
+            except ValueError:
+                self.error("invalid integer literal")
+            if n >= 1 << 63:
+                self.error("integer out of signed range")
+            return number(n)
+        if s[0] in ("'", '"'):
+            try:
+                value = ast.literal_eval(s)
+            except SyntaxError:
+                self.error("bad literal")
+            self.i += 1
+            if s[0] == "'":
+                if len(value) != 1:
+                    self.error("expected single character")
+                return number(ord(value))
+            raw = value.encode() + bytes(1)
+            label = self.label()
+            self.data.extend([label + ":", ".byte " + ", ".join(map(str, raw))])
+            return Expr("var", Type(len(raw), CHAR, len(raw)), (label,))
+        name = self.name()
+        if self.take("("):
+            if name not in self.functions:
+                self.error(f"undeclared function {name}")
+            result, params, variadic = self.functions[name]
+            args = []
+            if self.tok != ")":
+                while True:
+                    args.append(self.expr())
+                    if not self.take(","):
+                        break
+            self.expect(")")
+            if len(args) < len(params) or (not variadic and len(args) != len(params)):
+                self.error(f"wrong argument count for {name}")
+            return Expr("call", result, (name, params, args))
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        self.error(f"undeclared variable {name}")
+
+    # Expressions leave a sign-extended scalar or address in x0. Each spill
+    # occupies 16 bytes to keep sp aligned even during nested calls.
+    @staticmethod
+    def constant(n, reg="x0"):
+        lines = [f"movz {reg}, #{n & 65535}"]
+        for shift in (16, 32, 48):
+            part = (n >> shift) & 65535
+            if part:
+                lines.append(f"movk {reg}, #{part}, lsl #{shift}")
+        return "\n".join(lines)
+
+    def push(self):
+        self.emit("str x0, [sp, #-16]!")
+
+    def pop(self, reg="x1"):
+        self.emit(f"ldr {reg}, [sp], #16")
+
+    def address(self, a):
+        loc, = a.args
+        if a.op == "deref":
+            self.gen(loc)
+        elif isinstance(loc, int):
+            self.emit(self.constant(loc), "sub x0, x29, x0")
+        else:
+            self.emit(f"adrp x0, {loc}@PAGE", f"add x0, x0, {loc}@PAGEOFF")
+
+    def convert(self, t):
+        if t == INT:
+            self.emit("sxtw x0, w0")
+        elif t == CHAR:
+            self.emit("sxtb x0, w0")
+
+    def load(self, t):
+        if t.count is None:
+            self.emit({1:"ldrsb x0", 4:"ldrsw x0", 8:"ldr x0"}[t.size] + ", [x0]")
+
+    def gen(self, e):
+        op, t, args = e.op, e.typ, e.args
+        if op == "num":
+            self.emit(self.constant(args[0]))
+        elif op in ("var", "deref"):
+            self.address(e)
+            self.load(t)
+        elif op == "addr":
+            self.address(args[0])
+        elif op == "call":
+            name, params, values = args
+            for i in reversed(range(len(values))):
+                self.gen(values[i])
+                if i < len(params):
+                    self.convert(params[i])
+                self.push()
+            for i in range(len(params)):
+                self.pop(f"x{i}")
+            # Darwin places anonymous arguments in consecutive 8-byte stack slots.
+            extra = len(values) - len(params)
+            for i in range(1, extra):
+                self.emit(f"ldr x9, [sp, #{16*i}]", f"str x9, [sp, #{8*i}]")
+            self.emit("bl _" + name)
+            if extra:
+                self.emit(self.constant(16*extra, "x9"), "add sp, sp, x9")
+            self.convert(t)
+        elif op == "assign":
+            action, a, b, post = args
+            self.address(a)
+            self.push()
+            if action:
+                self.load(t)
+                self.push()
+            self.gen(b)
+            if action:
+                self.pop()
+                if post:
+                    self.emit("mov x3, x1")
+                self.operation(action, t, b.typ.decay())
+            self.convert(t)
+            self.pop()
+            self.emit({1:"strb w0", 4:"str w0", 8:"str x0"}[t.size] + ", [x1]")
+            if post:
+                self.emit("mov x0, x3")
+        elif op == "cast" or op.startswith("u"):
+            self.gen(args[0])
+            if op == "u!":
+                self.emit("cmp x0, #0", "cset x0, eq")
+            elif op == "u-":
+                self.emit("neg x0, x0")
+            elif op == "u~":
+                self.emit("mvn x0, x0")
+            self.convert(t)
+        elif op == "?":
+            other, done = self.label(), self.label()
+            self.gen(args[0])
+            self.emit("cbz x0, " + other)
+            self.gen(args[1])
+            self.emit("b " + done, other + ":")
+            self.gen(args[2])
+            self.emit(done + ":")
+        elif op in ("&&", "||"):
+            done = self.label()
+            self.gen(args[0])
+            self.emit(("cbz" if op == "&&" else "cbnz") + " x0, " + done)
+            self.gen(args[1])
+            self.emit(done + ":", "cmp x0, #0", "cset x0, ne")
+        else:
+            a, b = args
+            self.gen(a)
+            self.push()
+            self.gen(b)
+            self.pop()
+            self.operation(op, a.typ.decay(), b.typ.decay())
+            self.convert(t)
+
+    def operation(self, op, x, y):
+        # Left operand in x1, right in x0.
+        conditions = {"==":"eq", "!=":"ne", "<":"lt", ">":"gt", "<=":"le", ">=":"ge"}
+        if op in conditions:
+            self.emit("cmp x1, x0", "cset x0, " + conditions[op])
+        elif op == "%":
+            self.emit("sdiv x2, x1, x0", "msub x0, x2, x0, x1")
+        elif op == "-" and x.base and y.base:
+            self.emit("sub x0, x1, x0", self.constant(x.base.size, "x2"), "sdiv x0, x0, x2")
+        else:
+            if x.base or y.base:
+                reg = "x0" if x.base else "x1"
+                self.emit(self.constant((x.base or y.base).size, "x2"), f"mul {reg}, {reg}, x2")
+            inst = {"+":"add", "-":"sub", "*":"mul", "/":"sdiv", "&":"and",
+                    "|":"orr", "^":"eor", "<<":"lsl", ">>":"asr"}[op]
+            self.emit(f"{inst} x0, x1, x0")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("-o", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("-S", action="store_true", help="emit assembly")
+    mode.add_argument("-c", action="store_true", help="emit object file")
+    opts = parser.parse_args()
+    output = opts.o or (opts.source.with_suffix(".s" if opts.S else ".o")
+                        if opts.S or opts.c else Path("a.out"))
+    if output.resolve() == opts.source.resolve():
+        parser.error("output would overwrite input")
+    try:
+        asm = Compiler(opts.source.read_text()).compile()
+        if opts.S:
+            output.write_text(asm)
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "program.s"
+            path.write_text(asm)
+            cmd = ["cc", "-arch", "arm64", str(path), "-o", str(output)]
+            return subprocess.call(cmd + (["-c"] if opts.c else []))
+    except (ValueError, OSError) as exc:
+        print(f"{opts.source}:{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
