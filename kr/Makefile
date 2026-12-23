@@ -1,8 +1,8 @@
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra
-SOURCES = main.c lex.c parse.c data.c arm.c
+SOURCES = main.c lex.c parse.c data.c arm.c asm.c macho.c link.c
 INCLUDE = -DKR_INCLUDE='"$(CURDIR)/include"'
 
-krc: $(SOURCES) cc.h
+krc: $(SOURCES) cc.h macho.h
 	$(CC) $(CFLAGS) $(INCLUDE) $(SOURCES) -o $@
 
 .PHONY: test clean bootstrap demo
@@ -16,6 +16,7 @@ test: krc
 bootstrap: krc
 	./krc $(INCLUDE) $(SOURCES) -o krc2
 	./krc2 $(INCLUDE) $(SOURCES) -o krc3
+	cmp krc2 krc3
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	for src in $(SOURCES); do \
 	    ./krc $(INCLUDE) -S "$$src" -o "$$dir/first.s"; \

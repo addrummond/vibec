@@ -1,4 +1,4 @@
-#include "cc.h"
+#include "macho.h"
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -22,7 +22,7 @@ static char *temporary(char *ext) {
     return s;
 }
 
-static void run(char **args) {
+static void preprocess(char **args) {
     int pid = fork();
     if (pid < 0)
         error(NULL, "cannot fork");
@@ -49,6 +49,24 @@ static char *output(char *s, char *ext) {
     return format("%.*s.%s", (int)strlen(p) - 2, p, ext);
 }
 
+static void compile(char *input, char *as) {
+    FILE *in = fopen(input, "r");
+    if (!in)
+        error(NULL, "cannot open %s", input);
+
+    out = eq(as, "-") ? stdout : fopen(as, "w");
+    if (!out)
+        error(NULL, "cannot write %s", as);
+    begin_unit();
+    types();
+    lex(in);
+    fclose(in);
+    parse();
+    end_unit();
+    if (out != stdout && fclose(out))
+        error(NULL, "write failed");
+}
+
 int main(int argc, char **argv) {
     char **cpp = alloc((argc * 2 + 20) * sizeof(char *));
     char **link = alloc((argc + 10) * sizeof(char *));
@@ -64,7 +82,7 @@ int main(int argc, char **argv) {
     cpp[nc++] = "-isystem";
     cpp[nc++] = KR_INCLUDE;
     cpp[nc++] = "-D__KRC__=1";
-    link[nl++] = "cc";
+
     for (int i = 1; i < argc; i++) {
         char *s = argv[i];
         if (eq(s, "-S"))
@@ -84,20 +102,23 @@ int main(int argc, char **argv) {
                     error(NULL, "missing option argument");
                 cpp[nc++] = argv[i];
             }
-        } else if (ends(s, ".c") || ends(s, ".i") || eq(s, "-")) {
+        } else if (ends(s, ".c") || ends(s, ".i") || ends(s, ".s") || eq(s, "-")) {
             src[ns++] = s;
             link[nl++] = NULL;
-        } else if (ends(s, ".o") || ends(s, ".a") || ends(s, ".s") || !strncmp(s, "-l", 2) ||
-                   !strncmp(s, "-L", 2))
+        } else if (ends(s, ".o") || ends(s, ".a") || !strncmp(s, "-l", 2) || !strncmp(s, "-L", 2))
             link[nl++] = s;
         else
             error(NULL, "unknown option or input %s", s);
     }
-    if (dest && !eq(dest, "-"))
+    if (dest && !eq(dest, "-")) {
+        for (int i = 0; i < nl; i++)
+            if (link[i] && eq(dest, link[i]))
+                error(NULL, "input and output are the same file");
         for (int i = 0; i < ns; i++)
             if (eq(dest, src[i]))
                 error(NULL, "input and output are the same file");
-    if (nl == 1)
+    }
+    if (!nl)
         error(NULL, "usage: krc [-E|-S|-c] [-I dir] [-D name] [-o file] source.c ...");
     if (dest && ns > 1 && (asm_only || obj || pre))
         error(NULL, "multiple inputs with one output");
@@ -107,47 +128,35 @@ int main(int argc, char **argv) {
     if (!tmp)
         error(NULL, "cannot create temporary directory");
     atexit(cleanup);
-    int index = 1;
+    int index = 0;
     for (int i = 0; i < ns; i++) {
         char *s = src[i], *input = s;
-        if (pre || !ends(s, ".i")) {
-            input = pre ? (dest ? dest : "-") : temporary("i");
-            cpp[nc] = s;
-            cpp[nc + 1] = "-o";
-            cpp[nc + 2] = input;
-            run(cpp);
-            if (pre)
+        char *as = s;
+        if (ends(s, ".s")) {
+            if (pre || asm_only)
                 continue;
+        } else {
+            if (pre || !ends(s, ".i")) {
+                input = pre ? (dest ? dest : "-") : temporary("i");
+                cpp[nc] = s;
+                cpp[nc + 1] = "-o";
+                cpp[nc + 2] = input;
+                preprocess(cpp);
+                if (pre)
+                    continue;
+            }
+            as = asm_only ? (dest ? dest : output(s, "s")) : temporary("s");
+            compile(input, as);
         }
-        FILE *in = fopen(input, "r");
-        if (!in)
-            error(NULL, "cannot open %s", input);
-
-        char *as = asm_only ? (dest ? dest : output(s, "s")) : temporary("s");
-        out = eq(as, "-") ? stdout : fopen(as, "w");
-        if (!out)
-            error(NULL, "cannot write %s", as);
-        begin_unit();
-        types();
-        lex(in);
-        fclose(in);
-        parse();
-        end_unit();
-        if (out != stdout && fclose(out))
-            error(NULL, "write failed");
         if (asm_only)
             continue;
         char *o = obj ? (dest ? dest : output(s, "o")) : temporary("o");
-        char *args[] = {"cc", "-arch", "arm64", "-c", as, "-o", o, NULL};
-        run(args);
+        assemble(as, o);
         while (link[index])
             index++;
         link[index++] = o;
     }
-    if (!asm_only && !obj && !pre) {
-        link[nl++] = "-o";
-        link[nl++] = dest ? dest : "a.out";
-        run(link);
-    }
+    if (!asm_only && !obj && !pre)
+        link_objects(link, nl, dest ? dest : "a.out");
     return 0;
 }
